@@ -13,10 +13,12 @@ type DemoMessage = {
   text: string;
 };
 export const demoChannel = "C0DEMO";
-export const demoMembers: ChatMember[] = [
-  { ref: "U0DEMOALEX", name: "Alex Chen", handle: "alex" },
-  { ref: "U0DEMOMAYA", name: "Maya Patel", handle: "maya" },
-  { ref: "U0DEMOSAM", name: "Sam Rivera", handle: "sam" },
+/** Slack would confirm the email; Priya has no Proxdesk account yet. */
+export const demoMembers: (ChatMember & { email: string })[] = [
+  { ref: "U0DEMOALEX", name: "Alex Chen", handle: "alex", email: "alex@example.com" },
+  { ref: "U0DEMOMAYA", name: "Maya Patel", handle: "maya", email: "maya@example.com" },
+  { ref: "U0DEMOSAM", name: "Sam Rivera", handle: "sam", email: "sam@example.com" },
+  { ref: "U0DEMOPRIYA", name: "Priya Nair", handle: "priya", email: "priya@example.com" },
 ];
 
 /**
@@ -53,8 +55,11 @@ export class DemoSlackAdapter implements ChatAdapter {
   async privateReply(target: ChatTarget, message: ChatMessage) {
     this.record("private", target, message);
   }
+  async directMessage(userRef: string, message: ChatMessage) {
+    this.record("private", { conversation: userRef, user: userRef }, message);
+  }
   async directory() {
-    return demoMembers;
+    return demoMembers.map(({ ref, name, handle }) => ({ ref, name, handle }));
   }
   /** Simulates a member mentioning the bot; returns what the bot sent in reply. */
   async mention(userRef: string, text: string) {
@@ -69,6 +74,7 @@ export class DemoSlackAdapter implements ChatAdapter {
         userRef,
         userName: member.name,
         userHandle: member.handle,
+        verifiedEmail: member.email,
         conversation: demoChannel,
         thread: target.thread,
         text,

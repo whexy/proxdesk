@@ -366,6 +366,12 @@ export class DiscordAdapter implements ChatAdapter {
   notify(target: ChatTarget, message: ChatMessage) {
     return this.reply(target, message);
   }
+  async directMessage(userRef: string, message: ChatMessage) {
+    const dm = await this.rest<{ id: string }>("POST", "/users/@me/channels", {
+      recipient_id: userRef,
+    });
+    await this.post(dm.id, { conversation: dm.id, user: userRef }, message, false);
+  }
   /**
    * A direct message to the requester. When Discord refuses it, the channel
    * gets a notice without the content, which may be a link code.
@@ -373,10 +379,7 @@ export class DiscordAdapter implements ChatAdapter {
   async privateReply(target: ChatTarget, message: ChatMessage) {
     if (!target.guild) return this.reply(target, message);
     try {
-      const dm = await this.rest<{ id: string }>("POST", "/users/@me/channels", {
-        recipient_id: target.user,
-      });
-      await this.post(dm.id, target, message, false);
+      await this.directMessage(target.user, message);
     } catch (error) {
       if (!(error instanceof DiscordError && error.code === 50007))
         console.error("Discord direct message failed:", error);

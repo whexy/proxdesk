@@ -48,7 +48,7 @@ Import matches users by email, and a chat-only member, which has no email, by on
 
 - Existing users get the file's name, role, and status, unless that would leave no enabled administrator who can sign in.
 - New users get no password. Chat-only members and users with a single sign-on identity in the file are created as the file says; the others stay disabled until an administrator sets a password under **Members**.
-- Only an account that can sign in to the web, with an email and a password or single sign-on identity, can be an administrator. Other accounts the file names as administrators are imported as members, with a warning.
+- A web account the file names as administrator is imported as a member, with a warning, if it has no password or single sign-on identity yet. Chat-only administrators keep their role.
 - Each user in the file gets exactly the file's VM grants. Users missing from the file are left unchanged.
 - Chat identities and settings in the file are added or updated, and an identity linked to another account moves to the file's account.
 

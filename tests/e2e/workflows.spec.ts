@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type APIRequestContext, type Page } from "@playwright/test";
 import { WebSocketServer } from "ws";
 import { once } from "node:events";
 
@@ -257,22 +257,104 @@ test("administrators link chat members and create chat-only members", async ({
   await page.getByRole("button", { name: "Close dialog" }).click();
 });
 
-test("a chat user links their account through the link the bot sends", async ({
+/** Mentions the demo bot as a chat user and returns its private or thread reply. */
+async function mention(request: APIRequestContext, userRef: string, text: string) {
+  const headers = { origin: "http://localhost:3100" };
+  await request.post("/api/auth/demo", { data: { role: "admin" }, headers });
+  const response = await request.post("/api/demo/chat", {
+    data: { userRef, text },
+    headers,
+  });
+  return (await response.json()).messages[0].text as string;
+}
+async function linkPath(request: APIRequestContext, userRef: string) {
+  const text = await mention(request, userRef, "link");
+  return new URL(text.match(/<(http[^|>]+)\|/)![1]).pathname;
+}
+async function expectFitsPhone(page: Page, screenshot: string) {
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+  ).toBe(true);
+  await page.screenshot({ path: `/tmp/proxdesk-${screenshot}-mobile.png`, fullPage: true });
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.screenshot({ path: `/tmp/proxdesk-${screenshot}.png`, fullPage: true });
+}
+
+test("a chat user creates an account, requests a VM, and gets it", async ({
+  page,
+  request,
+  browser,
+}) => {
+  await page.goto(await linkPath(request, "U0DEMOPRIYA"));
+  await expect(page.getByRole("heading", { name: "Create your account" })).toBeVisible();
+  await expect(page.getByLabel("Email address")).toHaveValue("priya@example.com");
+  await page.getByLabel("Password", { exact: true }).fill("a-long-password-1");
+  await page.getByLabel(/VM you need/).fill("maya-research");
+  await expectFitsPhone(page, "signup");
+  await page.getByRole("button", { name: "Create account" }).click();
+  const own = page.getByRole("region", { name: "Your VM requests" });
+  await expect(own).toContainText("maya-research");
+  await expect(page).toHaveURL("/");
+  await expect(page.getByText("No machines assigned")).toBeVisible();
+  await expectFitsPhone(page, "requested");
+  await page.getByRole("button", { name: "Request a VM" }).click();
+  await page.getByLabel("VM you need").fill("a GPU box");
+  await page.getByRole("button", { name: "Send request" }).click();
+  await expect(own).toContainText("a GPU box");
+  await page.getByRole("button", { name: "Withdraw request for a GPU box" }).click();
+  await expect(own).not.toContainText("a GPU box");
+
+  const admin = await (await browser.newContext()).newPage();
+  await signIn(admin, "administrator");
+  await admin.getByRole("button", { name: /^Members/ }).click();
+  await expect(admin.getByRole("region", { name: "VM requests" })).toContainText(
+    "priya@example.com",
+  );
+  await expectFitsPhone(admin, "requests");
+  await admin.getByRole("button", { name: "Review request from Priya Nair" }).click();
+  await expect(admin.getByLabel("VM to give")).toHaveValue("132");
+  await expectFitsPhone(admin, "review");
+  await admin.getByRole("button", { name: "Approve", exact: true }).click();
+  await expect(admin.getByRole("status")).toContainText("Access granted to Priya Nair");
+  await expect(admin.getByRole("region", { name: "VM requests" })).toHaveCount(0);
+
+  await expect(
+    page.getByRole("button", { name: "View maya-research details" }),
+  ).toBeVisible();
+  await expect(own).toHaveCount(0);
+});
+
+test("a chat-only member made administrator is told so; a registered admin links instead", async ({
   page,
   request,
 }) => {
-  const origin = { origin: "http://localhost:3100" };
-  await request.post("/api/auth/demo", { data: { role: "admin" }, headers: origin });
-  const response = await request.post("/api/demo/chat", {
-    data: { userRef: "U0DEMOSAM", text: "link" },
-    headers: origin,
-  });
-  const { messages } = await response.json();
-  const path = new URL(messages[0].text.match(/<(http[^|>]+)\|/)[1]).pathname;
+  await signIn(page, "administrator");
+  await page.getByRole("button", { name: /^Members/ }).click();
+  await page
+    .getByRole("row")
+    .filter({ hasText: "Sam Rivera" })
+    .getByRole("button", { name: "Manage access" })
+    .click();
+  await page.getByLabel("Role").selectOption("admin");
+  await expect(page.getByRole("dialog")).toContainText("create their account");
+  await page.getByRole("button", { name: "Save access" }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await page.context().clearCookies();
 
+  const path = await linkPath(request, "U0DEMOSAM");
   await page.goto(path);
+  await expect(page.getByRole("note")).toContainText("You have been made an administrator");
+  await expect(page.getByLabel(/VM you need/)).toHaveCount(0);
+  await page.screenshot({ path: "/tmp/proxdesk-signup-admin.png", fullPage: true });
+
+  await page.getByRole("button", { name: "I am a registered admin" }).click();
   await expect(page.getByText("Sign in to link your chat account.")).toBeVisible();
-  await page.getByRole("button", { name: "Explore as member" }).click();
+  await page.getByRole("button", { name: "Create a new account instead" }).click();
+  await page.getByRole("button", { name: "I am a registered admin" }).click();
+  await page.getByLabel("Email address").fill("admin@example.com");
+  await page.getByLabel("Password").fill("demo-proxdesk");
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await expect(
     page.getByText("Link Slack user @sam (ID U0DEMOSAM) to your account?", {
       exact: true,
@@ -281,18 +363,9 @@ test("a chat user links their account through the link the bot sends", async ({
   await expect(page.getByRole("note")).toContainText(
     "Only confirm if you just asked the bot for this link yourself.",
   );
-  await page.setViewportSize({ width: 390, height: 844 });
-  expect(
-    await page.evaluate(
-      () => document.documentElement.scrollWidth <= innerWidth,
-    ),
-  ).toBe(true);
-  await page.screenshot({ path: "/tmp/proxdesk-link-mobile.png", fullPage: true });
-  await page.setViewportSize({ width: 1440, height: 1000 });
-  const confirm = page.getByRole("button", { name: "Link account" });
-  await expect(confirm).toBeDisabled();
-  await page.getByLabel(/Move it to mine/).check();
-  await confirm.click();
+  await expect(page.getByText("becomes part of your account")).toBeVisible();
+  await expectFitsPhone(page, "link");
+  await page.getByRole("button", { name: "Link account" }).click();
   await expect(
     page.getByText(
       "Slack user @sam (ID U0DEMOSAM) is linked to your account. Mention the bot in Slack to manage your VMs.",
@@ -300,15 +373,13 @@ test("a chat user links their account through the link the bot sends", async ({
     ),
   ).toBeVisible();
   await page.getByRole("link", { name: "Continue to Proxdesk" }).click();
-  await expect(
-    page.getByRole("heading", { name: "Virtual machines", exact: true }),
-  ).toBeVisible();
+  await page.getByRole("button", { name: /^Members/ }).click();
+  await expect(page.getByRole("row").filter({ hasText: "admin@example.com" })).toBeVisible();
+  await expect(page.getByRole("row").filter({ hasText: "Sam Rivera" })).toHaveCount(0);
 
   await page.getByRole("button", { name: "Account menu" }).click();
   await page.getByRole("button", { name: "Chat accounts" }).click();
   const dialog = page.getByRole("dialog");
-  await expect(dialog).toContainText("Alex Chen");
-  await expect(dialog).toContainText("Sam Rivera");
   await dialog.getByRole("button", { name: "Unlink Sam Rivera" }).click();
   await expect(dialog).not.toContainText("Sam Rivera");
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
@@ -316,6 +387,11 @@ test("a chat user links their account through the link the bot sends", async ({
   await page.goto(path);
   await expect(page.getByRole("main").getByRole("alert")).toHaveText(
     "This link is invalid or has expired",
+  );
+  await page.context().clearCookies();
+  await page.goto(path);
+  await expect(page.getByRole("main").getByRole("alert")).toContainText(
+    "Ask the bot for a new one",
   );
 });
 

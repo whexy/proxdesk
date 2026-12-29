@@ -2,6 +2,9 @@ import { handleApi } from "../../lib/api";
 import type { Config } from "../../lib/config";
 import type {
   AdapterStatus,
+  ApprovalDecision,
+  ApprovalPrompt,
+  ApprovalRef,
   ChatAdapter,
   ChatMember,
   ChatTarget,
@@ -22,6 +25,25 @@ export class FakeAdapter implements ChatAdapter {
     { ref: "U0DEMOMAYA", name: "Maya Patel", handle: "maya" },
     { ref: "U0NEW", name: "New Person", handle: "new" },
   ];
+  /** The emails the platform vouches for, by user ID. */
+  emails: Record<string, string> = {};
+  prompts: { userRef: string; prompt: ApprovalPrompt }[] = [];
+  closed: { ref: ApprovalRef; text: string }[] = [];
+  /** Presses a button on a prompt. */
+  decide!: (decision: ApprovalDecision) => Promise<void>;
+  onDecision(handler: (decision: ApprovalDecision) => Promise<void>) {
+    this.decide = handler;
+  }
+  async requestApproval(userRef: string, prompt: ApprovalPrompt) {
+    this.prompts.push({ userRef, prompt });
+    return { conversation: `D-${userRef}`, message: String(this.prompts.length) };
+  }
+  async closeApproval(ref: ApprovalRef, m: ChatMessage) {
+    this.closed.push({ ref, text: plain(m) });
+  }
+  async directMessage(userRef: string, m: ChatMessage) {
+    this.record("private", { conversation: `D-${userRef}`, user: userRef }, m);
+  }
   private handler?: (message: IncomingMessage) => Promise<void>;
   constructor(id = "slack", label = "Slack", private hasPrivate = true) {
     this.id = id;
@@ -59,6 +81,7 @@ export class FakeAdapter implements ChatAdapter {
       userRef,
       userName,
       userHandle: userRef.toLowerCase(),
+      verifiedEmail: this.emails[userRef],
       conversation,
       thread: "1.1",
       text,

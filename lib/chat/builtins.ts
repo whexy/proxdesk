@@ -1,7 +1,9 @@
+import { requesterAccount, requestVM, signUpState } from "../onboarding";
 import type { Action, Operation, VM } from "../types";
 import {
   optionalVM,
   registerCommand,
+  ChatError,
   type ChatCommand,
   type CommandContext,
 } from "./commands";
@@ -81,7 +83,7 @@ export function help(ctx: Pick<CommandContext<unknown>, "message" | "commands" |
         ]),
     ),
     paragraph(
-      `I reply in a thread and again when an action finishes. To use your VMs, link your ${ctx.platform} account to Proxdesk with `,
+      `I reply in a thread and again when an action finishes. To use the website too, ${ctx.message.verifiedEmail ? "create an account or link the one you have" : `link your ${ctx.platform} account to Proxdesk`} with `,
       code(`${name}link`),
       ".",
     ),
@@ -146,7 +148,11 @@ export const builtins: ChatCommand<any>[] = [
                 ]),
               ),
             )
-          : text("You have no VMs. Ask an administrator for access."),
+          : text(
+              "You have no VMs. Mention me with ",
+              code("request"),
+              " and the VM you need.",
+            ),
       );
     },
   } satisfies ChatCommand<string[]>,
@@ -155,8 +161,40 @@ export const builtins: ChatCommand<any>[] = [
   power("reboot", "reboot", ["restart"], "restart the guest OS"),
   power("reset", "reset", [], "hard reset; unsaved work is lost"),
   {
+    name: "request",
+    summary: "ask an administrator for a VM, by name or in your own words",
+    usage: "<vm>",
+    args: (words) => words,
+    async run(ctx) {
+      const wanted = ctx.args.join(" ");
+      if (!wanted)
+        throw new ChatError(
+          text("Which VM do you need? Add its name, or say what it is for: ", code("request alex-dev"), "."),
+        );
+      if (wanted.length > 200)
+        throw new ChatError(text(icon("error"), " Keep the request under 200 characters."));
+      const user = ctx.account ?? requesterAccount(ctx.services, ctx.message) ?? ctx.requireAccount();
+      requestVM(ctx.services, user, wanted);
+      await ctx.reply(
+        message(
+          paragraph(icon("wait"), " I've asked the administrators. You'll hear from me when one decides."),
+          ...(user.email === null && ctx.message.verifiedEmail
+            ? [
+                paragraph(
+                  "To open its console in your browser, create a web account: mention me with ",
+                  code("join"),
+                  ".",
+                ),
+              ]
+            : []),
+        ),
+      );
+    },
+  } satisfies ChatCommand<string[]>,
+  {
     name: "link",
-    summary: "link your account to Proxdesk",
+    aliases: ["join"],
+    summary: "create your Proxdesk account, or link the one you have",
     async run(ctx) {
       const { message: m, services } = ctx;
       const code = services.store.createLinkCode(
@@ -164,7 +202,19 @@ export const builtins: ChatCommand<any>[] = [
         m.userRef,
         m.userName,
         m.userHandle,
+        m.verifiedEmail,
       );
+      if (signUpState(services, m).state === "available") {
+        await ctx.privateReply(
+          text(
+            icon("link"),
+            " ",
+            link(`${services.config.origin}/link/${code}`, "Open this link"),
+            " within 10 minutes to create your Proxdesk account, or to sign in if you already have one. It works once; don't share it.",
+          ),
+        );
+        return;
+      }
       const current = services.store.chatIdentity(m.platform, m.userRef);
       await ctx.privateReply(
         message(

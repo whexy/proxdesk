@@ -255,6 +255,15 @@ async function checkSlack(
       status: "ok",
       message: `Slack bot token valid (@${auth.user} in ${auth.team})`,
     });
+    if (
+      typeof auth.scopes === "string" &&
+      !auth.scopes.split(",").includes("users:read.email")
+    )
+      checks.push({
+        status: "warn",
+        message:
+          "The Slack app lacks the users:read.email scope, so people cannot create their own accounts from Slack. Add it and reinstall the app.",
+      });
   } catch (error) {
     checks.push({ status: "fail", message: `SLACK_BOT_TOKEN: ${describe(error)}` });
     return checks;

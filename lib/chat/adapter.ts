@@ -1,3 +1,4 @@
+import type { Permission } from "../types";
 import type { ChatMessage } from "./message";
 
 /**
@@ -27,6 +28,12 @@ export type IncomingMessage = {
    * platform has none or the adapter cannot look it up.
    */
   userHandle: string;
+  /**
+   * An email the platform has confirmed belongs to the sender, and only for
+   * members of the workspace the bot serves. The sender can create a Proxdesk
+   * account with it, so leave it out when either is uncertain.
+   */
+  verifiedEmail?: string;
   conversation: string;
   thread?: string;
   /** The text with the bot mention removed. */
@@ -42,6 +49,33 @@ export type ChatMember = { ref: string; name: string; handle: string };
 export type AdapterStatus = {
   state: "connecting" | "connected" | "disconnected";
   lastError: string;
+};
+
+/** Asks an administrator to approve or decline a member's VM request. */
+export type ApprovalPrompt = {
+  requestId: string;
+  message: ChatMessage;
+  /** The requester's user ID on this platform, which `requester` in the message mentions. */
+  requesterRef?: string;
+  vms: { id: number; name: string }[];
+  selected?: number;
+  permissions: { id: Permission; label: string; checked: boolean }[];
+};
+/** Where a prompt was sent; stored with the request, so it must stay JSON-serializable. */
+export type ApprovalRef = {
+  platform: string;
+  /** The administrator it was sent to. */
+  userRef: string;
+  conversation: string;
+  message: string;
+};
+export type ApprovalDecision = {
+  requestId: string;
+  /** Who pressed the button, as authenticated by the platform. */
+  userRef: string;
+  decision: "approve" | "decline";
+  vmId?: number;
+  permissions: string[];
 };
 
 export interface ChatAdapter {
@@ -60,6 +94,17 @@ export interface ChatAdapter {
   notify(target: ChatTarget, message: ChatMessage): Promise<void>;
   /** A reply only the requester can see; without it the bot replies in the thread. */
   privateReply?(target: ChatTarget, message: ChatMessage): Promise<void>;
+  /** A message to one person outside any conversation, such as a decision on their request. */
+  directMessage?(userRef: string, message: ChatMessage): Promise<void>;
+  /** Sends an approval prompt with controls; without it, administrators get a message pointing to the web. */
+  requestApproval?(
+    userRef: string,
+    prompt: ApprovalPrompt,
+  ): Promise<Pick<ApprovalRef, "conversation" | "message">>;
+  /** Replaces a sent prompt, controls included, with its outcome. */
+  closeApproval?(ref: ApprovalRef, message: ChatMessage): Promise<void>;
+  /** Called once, before start(), when the adapter has requestApproval. */
+  onDecision?(handler: (decision: ApprovalDecision) => Promise<void>): void;
   /** People an administrator can link to accounts. */
   directory?(): Promise<ChatMember[]>;
 }

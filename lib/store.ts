@@ -16,7 +16,9 @@ import type {
   ChatIdentity,
   Permission,
   User,
+  VMRequest,
 } from "./types";
+import type { ApprovalRef } from "./chat/adapter";
 import {
   defaultSettings,
   settingsSchema,
@@ -72,6 +74,19 @@ function chatIdentity(row: Row): ChatIdentity {
     createdAt: row.created_at,
   };
 }
+function vmRequest(row: Row): VMRequest {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    userName: row.user_name,
+    userEmail: row.user_email,
+    wanted: row.wanted,
+    status: row.status,
+    createdAt: row.created_at,
+  };
+}
+const vmRequestQuery =
+  "SELECT vm_requests.*, users.name AS user_name, users.email AS user_email FROM vm_requests JOIN users ON users.id=vm_requests.user_id";
 /** Every action a Slack binding allowed; console needs the web, so it is not included. */
 export const chatActions: Permission[] = [
   "view",
@@ -86,7 +101,7 @@ export const accountLabel = (who: Pick<User, "email" | "name">) =>
 export const lastAdminError =
   "Keep at least one enabled administrator who can sign in";
 export const adminSignInError =
-  "Only an account that can sign in to the web can be an administrator; give it an email and a password or single sign-on first";
+  "An account with an email needs a password or single sign-on before it can be an administrator";
 export type Migration = (db: DatabaseSync) => void;
 // Append only: a released migration must never change, because user_version
 // records which ones a database has already applied.
@@ -153,6 +168,12 @@ export const migrations: Migration[] = [
     db.exec(
       "ALTER TABLE chat_link_codes ADD COLUMN handle TEXT NOT NULL DEFAULT ''",
     ),
+  (db) =>
+    db.exec(`
+      ALTER TABLE chat_link_codes ADD COLUMN email TEXT;
+      CREATE TABLE vm_requests (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, wanted TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, decided_at TEXT, prompts TEXT NOT NULL DEFAULT '[]');
+      CREATE INDEX vm_requests_user ON vm_requests(user_id);
+    `),
 ];
 export const schemaVersion = migrations.length;
 export function userVersion(db: DatabaseSync) {
@@ -286,6 +307,7 @@ export class Store {
   }) {
     if (
       input.role === "admin" &&
+      input.email !== null &&
       !this.canSignIn({
         email: input.email,
         password: !!input.password,
@@ -338,6 +360,12 @@ export class Store {
       throw new Error("This email is already linked to a different identity");
     return user(row);
   }
+  findOidc(issuer: string, subject: string) {
+    const row = this.db
+      .prepare("SELECT * FROM users WHERE oidc_issuer=? AND oidc_subject=?")
+      .get(issuer, subject) as Row | undefined;
+    return row && user(row);
+  }
   usersWithIdentity() {
     return (
       this.db.prepare("SELECT * FROM users ORDER BY email").all() as Row[]
@@ -378,6 +406,8 @@ export class Store {
       throw new Error(lastAdminError);
     if (
       patch.role === "admin" &&
+      // A chat-only member administers through chat until they sign up.
+      (current.email ?? patch.email ?? null) !== null &&
       !this.canSignIn({
         email: current.email ?? patch.email ?? null,
         password: !!row.password || !!patch.password,
@@ -410,6 +440,27 @@ export class Store {
       this.db.prepare("DELETE FROM sessions WHERE user_id=?").run(id);
     return this.getUser(id)!;
   }
+  /** The enabled chat-only member that exists solely for this identity, which linking it elsewhere would strand. */
+  chatOnlyMember(platform: string, userRef: string) {
+    const identity = this.chatIdentity(platform, userRef);
+    const owner = identity && this.getUser(identity.userId);
+    return owner?.email === null &&
+      owner.enabled &&
+      this.chatIdentities(owner.id).length === 1
+      ? owner
+      : undefined;
+  }
+  /** Moves a chat-only member's role, VM access, requests, and identities into another account, then removes it. */
+  mergeChatOnlyMember(from: User, into: User) {
+    if (from.role === "admin" && into.role !== "admin")
+      this.updateUser(into.id, { role: "admin" });
+    const access = new Map(this.grants(into.id).map((g) => [g.vmId, g.permissions]));
+    for (const { vmId, permissions } of this.grants(from.id))
+      this.grant(into.id, vmId, [...(access.get(vmId) ?? []), ...permissions]);
+    for (const table of ["vm_requests", "chat_identities"])
+      this.db.prepare(`UPDATE ${table} SET user_id=? WHERE user_id=?`).run(into.id, from.id);
+    this.deleteUser(from.id);
+  }
   /** Removes the account with its grants, chat identities, and sessions. */
   deleteUser(id: string) {
     const current = this.getUser(id);
@@ -417,7 +468,7 @@ export class Store {
     if (this.isLastAdmin(id)) throw new Error(lastAdminError);
     // The schema cascades through foreign keys; an explicit delete keeps this
     // true on a connection that has them turned off.
-    for (const table of ["grants", "chat_identities", "sessions"])
+    for (const table of ["grants", "chat_identities", "sessions", "vm_requests"])
       this.db.prepare(`DELETE FROM ${table} WHERE user_id=?`).run(id);
     this.db.prepare("DELETE FROM users WHERE id=?").run(id);
     return current;
@@ -671,12 +722,63 @@ export class Store {
       .run(platform, userRef);
     return existing;
   }
+  createVMRequest(userId: string, wanted: string) {
+    const id = randomUUID();
+    this.db
+      .prepare("INSERT INTO vm_requests (id,user_id,wanted,status,created_at) VALUES (?,?,?,'pending',?)")
+      .run(id, userId, wanted, new Date().toISOString());
+    return this.vmRequest(id)!;
+  }
+  vmRequest(id: string) {
+    const row = this.db
+      .prepare(`${vmRequestQuery} WHERE vm_requests.id=?`)
+      .get(id) as Row | undefined;
+    return row && vmRequest(row);
+  }
+  pendingVMRequests() {
+    return (
+      this.db
+        .prepare(`${vmRequestQuery} WHERE status='pending' ORDER BY created_at`)
+        .all() as Row[]
+    ).map(vmRequest);
+  }
+  /** The member's open requests, and those declined in the past week. */
+  vmRequests(userId: string) {
+    return (
+      this.db
+        .prepare(
+          `${vmRequestQuery} WHERE user_id=? AND (status='pending' OR (status='declined' AND decided_at>?)) ORDER BY created_at DESC`,
+        )
+        .all(userId, new Date(Date.now() - 7 * 86400_000).toISOString()) as Row[]
+    ).map(vmRequest);
+  }
+  decideVMRequest(id: string, status: "approved" | "declined") {
+    this.db
+      .prepare("UPDATE vm_requests SET status=?,decided_at=? WHERE id=?")
+      .run(status, new Date().toISOString(), id);
+  }
+  /** Messages asking administrators to decide, kept so they can be closed once one of them has. */
+  vmRequestPrompts(id: string): ApprovalRef[] {
+    const row = this.db
+      .prepare("SELECT prompts FROM vm_requests WHERE id=?")
+      .get(id) as Row | undefined;
+    return row ? JSON.parse(row.prompts) : [];
+  }
+  addVMRequestPrompt(id: string, ref: ApprovalRef) {
+    this.db
+      .prepare("UPDATE vm_requests SET prompts=? WHERE id=?")
+      .run(JSON.stringify([...this.vmRequestPrompts(id), ref]), id);
+  }
+  deleteVMRequest(id: string) {
+    this.db.prepare("DELETE FROM vm_requests WHERE id=?").run(id);
+  }
   /** A single-use code valid for ten minutes; only its hash is stored. */
   createLinkCode(
     platform: string,
     userRef: string,
     displayName: string,
     handle: string,
+    verifiedEmail?: string,
   ) {
     const code = randomBytes(32).toString("base64url");
     this.db
@@ -686,7 +788,7 @@ export class Store {
       .run(Date.now(), platform, userRef);
     this.db
       .prepare(
-        "INSERT INTO chat_link_codes (code,platform,user_ref,display_name,expires,handle) VALUES (?,?,?,?,?,?)",
+        "INSERT INTO chat_link_codes (code,platform,user_ref,display_name,expires,handle,email) VALUES (?,?,?,?,?,?,?)",
       )
       .run(
         digest(code),
@@ -695,6 +797,7 @@ export class Store {
         displayName,
         Date.now() + 10 * 60_000,
         handle,
+        verifiedEmail ?? null,
       );
     return code;
   }
@@ -708,6 +811,7 @@ export class Store {
         userRef: row.user_ref as string,
         displayName: row.display_name as string,
         handle: row.handle as string,
+        verifiedEmail: (row.email as string | null) ?? undefined,
         expires: row.expires as number,
       }
     );

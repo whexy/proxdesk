@@ -227,20 +227,17 @@ test("administrators delete members with their grants, identities, and sessions"
   assert.throws(() => s.store.deleteUser(other.id), /Keep at least one enabled administrator/);
 });
 
-test("only accounts that can sign in are administrators or count as the last one", async () => {
+test("a chat-only member can be an administrator, but never counts as the last one", async () => {
   const { s, admin, sam, session, call } = setup();
   const adminToken = session(admin.id);
   const promote = await call(adminToken, `/users/${sam.id}`, "PATCH", { role: "admin" });
-  assert.equal(promote.status, 409);
-  assert.match((await promote.json()).error, /Only an account that can sign in/);
-  assert.equal(s.store.getUser(sam.id)?.role, "member");
-  assert.throws(
-    () => s.store.createUser({ email: null, name: "Chat", role: "admin", enabled: true }),
-    /Only an account that can sign in/,
-  );
+  assert.equal(promote.status, 200);
+  assert.equal(s.store.getUser(sam.id)?.role, "admin");
+  assert.throws(() => s.store.updateUser(admin.id, { role: "member" }), /who can sign in/);
+  s.store.updateUser(sam.id, { role: "member" });
   assert.throws(
     () => s.store.createUser({ email: "x@example.com", name: "X", role: "admin", enabled: true }),
-    /Only an account that can sign in/,
+    /needs a password or single sign-on/,
   );
   // With SSO configured, an email is enough: the first SSO sign-in links it.
   s.store.sso = true;
@@ -258,7 +255,6 @@ test("only accounts that can sign in are administrators or count as the last one
   assert.equal(converted.status, 200);
   assert.equal((await converted.json()).user.role, "admin");
   s.store.updateUser(sam.id, { role: "member" });
-  // A chat-only administrator left by an older release does not count.
   const legacy = s.store.createUser({ email: null, name: "Legacy", role: "member", enabled: true });
   s.store.db.prepare("UPDATE users SET role='admin' WHERE id=?").run(legacy.id);
   assert.throws(() => s.store.updateUser(admin.id, { role: "member" }), /who can sign in/);

@@ -44,6 +44,9 @@ On Slack:
 - Connected but silent: invite the bot to the channel, and check that `SLACK_CHANNEL_ID` lists that channel's ID.
 - `not_in_channel` on the **Chat** page: the bot has not joined one of the channels.
 - `missing_scope`: the app was not reinstalled after its scopes changed.
+- The sign-up page says the email could not be confirmed: add the `users:read.email` scope and reinstall the app. If it has the scope, the person's Slack email is unconfirmed, or they belong to another organization.
+- An administrator gets no requests: they have not linked their Slack account. Requests wait under **Members** meanwhile.
+- The **Approve** button shows a warning sign in Slack: turn on **Interactivity** for the app.
 
 On Discord:
 

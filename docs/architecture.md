@@ -26,15 +26,19 @@ To open a console, Proxdesk checks the permission, asks Proxmox for a VNC proxy 
 
 ## Chat
 
-The bot has no permissions of its own. Each chat identity, such as a Slack user, is linked to one account, and a request runs as that account through the same checks as the web UI. Chat-only accounts have no email or password and cannot sign in to the web, so they cannot be administrators. Proxdesk always keeps one enabled administrator who can sign in.
+The bot has no permissions of its own. Each chat identity, such as a Slack user, is linked to one account, and a request runs as that account through the same checks as the web UI. Chat-only accounts have no email or password and cannot sign in to the web. One can be an administrator, whose rights then apply through chat. Proxdesk always keeps one enabled administrator who can sign in.
 
-A person links an identity with a code from the bot: 32 random bytes, stored hashed, bound to that identity, and valid once for 10 minutes. Redeeming it needs a signed-in session and a confirmation that names the identity by its platform username and user ID, never by its display name, which anyone can set to imitate someone else; moving an identity from another account needs a second confirmation.
+A person links an identity with a code from the bot: 32 random bytes, stored hashed, bound to that identity, and valid once for 10 minutes. Redeeming it needs a signed-in session and a confirmation that names the identity by its platform username and user ID, never by its display name, which anyone can set to imitate someone else; moving an identity from another web account needs a second confirmation.
+
+Without a session, the same code lets its chat user create an account. The account's email is the one the platform has confirmed, never one the person types: single sign-on links accounts by email, so a chosen address could capture someone else's sign-in. Slack addresses count only for members of the bot's own workspace. Single sign-on completes a sign-up only when the provider's verified email equals Slack's.
+
+A new account has no VM access. A request grants nothing until an administrator approves it, on the website or with a button in chat. The bot checks a button press against the presser's own linked account at that moment, and names the requester by platform mention, email, or user ID, not by display name alone.
 
 Each platform is an adapter behind the bot. Replies are built from platform-neutral messages that each adapter renders, escaping VM and display names so they cannot inject formatting or mentions. Adapters drop events they saw in the last 10 minutes, so a redelivered `reboot` does not reboot twice. Where to send a completion reply is stored with the operation, so it survives a restart.
 
 ## Audit log
 
-Console openings, power outcomes, account, grant, and settings changes, chat links, and manual backups are recorded. Members see their own events; administrators see the latest 100 events of the workspace. The log lives in the application database; it is not a tamper-proof external record.
+Console openings, power outcomes, account, grant, and settings changes, sign-ups, VM requests and decisions, chat links, and manual backups are recorded. Members see their own events; administrators see the latest 100 events of the workspace. The log lives in the application database; it is not a tamper-proof external record.
 
 ## Extensions
 

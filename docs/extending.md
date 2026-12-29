@@ -102,6 +102,8 @@ An adapter implements `ChatAdapter` from [lib/chat/adapter.ts](https://github.co
 | `reply(target, message)` | Answer where the request was made. |
 | `notify(target, message)` | Send a later follow-up, such as a completion, to a stored target. It may run after a restart. |
 | `privateReply?(target, message)` | Reach only the requester, or fail without showing the content to anyone else. Without it, `link`, `whoami`, and any command that answers privately get a public refusal asking the person to have an administrator link them. |
+| `directMessage?(userRef, message)` | Send one person a message outside any conversation, such as a decision on their request. |
+| `requestApproval?`, `closeApproval?`, `onDecision?` | Show an administrator a VM request with controls, replace it once decided, and report button presses with the presser's platform user ID. Without them, administrators get a direct message pointing to the website. |
 | `directory?()` | List people an administrator can link. Leave it out if the platform cannot list members; people then link themselves. |
 
 When a message arrives, the adapter must:
@@ -109,6 +111,7 @@ When a message arrives, the adapter must:
 - **Pass only messages addressed to the bot**, and ignore its own messages and other bots', so the bot cannot answer itself.
 - **Strip only the bot's own mention** from `text`, so the command parser sees the command; leave other mentions in, so a request that names someone else is rejected.
 - **Set `userHandle`** to the sender's unique platform username, which the link page shows with `userRef`. Never use the display name for it, since anyone can set that to another person's name; leave it empty if the platform has no such username.
+- **Set `verifiedEmail`** only to an address the platform has confirmed, and only for members of the workspace the bot serves. The sender can create a Proxdesk account with it. Leave it out when unsure.
 - **Pass each message once.** Platforms redeliver events after reconnects; remember recent event or message IDs and drop repeats, or a redelivered `reboot` reboots twice.
 - **Keep `target` JSON-serializable**: string fields only. It is stored with an operation and used for the completion notice, possibly by a restarted server.
 - **Set `conversation`** to the ID that `conversations` in `addChatAdapter` lists, so the bot can refuse requests elsewhere.
