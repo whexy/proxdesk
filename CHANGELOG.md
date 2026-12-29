@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.5.0](https://github.com/whexy/proxdesk/compare/v0.4.0...v0.5.0) (2026-12-29)
+
+
+### Features
+
+* **chat:** onboard people from Slack ([9e711bf](https://github.com/whexy/proxdesk/commit/9e711bf225a557c7c73153711ededcfc7b04f6b1))
+
+
+### Bug Fixes
+
+* **docs:** build the site without the web app's PostCSS config ([c23eae8](https://github.com/whexy/proxdesk/commit/c23eae8bfd62fdca7a8240adc1a08bd58e6a102d))
+
 ## [0.4.0](https://github.com/whexy/proxdesk/compare/v0.3.0...v0.4.0) (2026-11-27)
 
 
