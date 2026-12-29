@@ -3,6 +3,9 @@ import { defineConfig } from "vitepress";
 const repo = "https://github.com/whexy/proxdesk";
 
 export default defineConfig({
+  // Without this, Vite finds the web app's PostCSS config in the parent
+  // directory, whose plugins are not installed for the docs.
+  vite: { css: { postcss: {} } },
   title: "Proxdesk",
   description: "Self-service portal for shared Proxmox VMs",
   cleanUrls: true,
