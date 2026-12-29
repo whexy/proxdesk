@@ -1,6 +1,18 @@
 import { z } from "zod";
 import { allowsOrigin } from "./config";
 import { AppError, getServices, type Services } from "./services";
+import {
+  approveRequest,
+  declineRequest,
+  linkAccount,
+  onPromoted,
+  promptAdmins,
+  requestVM,
+  signUp,
+  signUpState,
+  signUpWithSso,
+  withdrawRequest,
+} from "./onboarding";
 import { settingsPatch } from "./settings";
 import { accountLabel } from "./store";
 import type { DemoSlackAdapter } from "./chat/demo";
@@ -51,6 +63,7 @@ const userPatch = z.object({
   password: z.string().min(12).max(256).optional(),
   assignments: z.array(assignmentInput).max(1000).optional(),
 });
+const wantedVM = z.string().trim().min(1).max(200);
 async function body(req: Request) {
   if (!req.headers.get("content-type")?.startsWith("application/json"))
     throw new AppError(415, "Use application/json");
@@ -80,6 +93,14 @@ function admin(who: User) {
   if (who.role !== "admin")
     throw new AppError(403, "Administrator access required");
 }
+/** For administrators, with the chat user IDs that identify a member without an email. */
+const pendingRequests = (s: Services) =>
+  s.store.pendingVMRequests().map((request) => ({
+    ...request,
+    chatAccounts: s.store
+      .chatIdentities(request.userId)
+      .map((i) => `${platformLabel(s, i.platform)} · ${i.userRef}`),
+  }));
 const platformLabel = (s: Services, id: string) =>
   s.chat?.adapter(id)?.label ?? id;
 async function directoryMember(s: Services, id: string, ref: string) {
@@ -264,6 +285,26 @@ export async function handleApi(
           "Your identity provider must supply a verified email address",
         );
       const email = z.email().max(254).parse(claims.email);
+      const linkPath =
+        typeof flow.returnTo === "string" && returnPath.test(flow.returnTo)
+          ? flow.returnTo
+          : undefined;
+      const signedUp =
+        linkPath &&
+        signUpWithSso(s, linkPath.slice("/link/".length), {
+          issuer: s.config.oidcIssuer!,
+          subject: claims.sub,
+          email,
+        });
+      if (signedUp)
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: "/",
+            "Cache-Control": "no-store",
+            ...sessionHeaders(s.store.createSession(signedUp.id)),
+          },
+        });
       const result = s.store.oidcUser(
         s.config.oidcIssuer!,
         claims.sub,
@@ -282,14 +323,58 @@ export async function handleApi(
       return new Response(null, {
         status: 302,
         headers: {
-          Location:
-            typeof flow.returnTo === "string" && returnPath.test(flow.returnTo)
-              ? flow.returnTo
-              : "/",
+          Location: linkPath ?? "/",
           "Cache-Control": "no-store",
           ...sessionHeaders(s.store.createSession(result.id)),
         },
       });
+    }
+    // Signed-out visitors: the unguessable code is what authorizes these.
+    const signUpMatch = path.match(/^\/signup\/([^/]+)$/);
+    if (signUpMatch && (method === "GET" || method === "POST")) {
+      const code = signUpMatch[1];
+      s.rateLimit("signup:global", 300, 60_000);
+      const pending = linkCode.test(code) ? s.store.linkCode(code) : undefined;
+      if (!pending)
+        throw new AppError(
+          404,
+          "This link is invalid or has expired. Ask the bot for a new one.",
+        );
+      if (method === "GET") {
+        const result = signUpState(s, pending);
+        return json({
+          state: result.state,
+          platformLabel: platformLabel(s, pending.platform),
+          userRef: pending.userRef,
+          handle: pending.handle,
+          ...(result.state === "available"
+            ? {
+                email: result.email,
+                admin: result.member?.role === "admin",
+                needsVM:
+                  !result.member ||
+                  (result.member.role !== "admin" &&
+                    !s.store.grants(result.member.id).length &&
+                    !s.store.vmRequests(result.member.id).length),
+              }
+            : {}),
+          ...(result.state === "unavailable" ? { reason: result.reason } : {}),
+        });
+      }
+      const input = z
+        .object({
+          password: z.string().min(12).max(256),
+          wanted: wantedVM.optional(),
+        })
+        .parse(inputBody);
+      s.rateLimit(`signup:${pending.platform}:${pending.userRef}`, 20);
+      const created = signUp(s, code, { password: input.password });
+      if (input.wanted) requestVM(s, created, input.wanted);
+      return json(
+        { user: created },
+        201,
+        sessionHeaders(s.store.createSession(created.id)),
+      );
     }
     if (!who) throw new AppError(401, "Sign in to continue");
     if (method === "POST" && path === "/auth/logout") {
@@ -333,7 +418,13 @@ export async function handleApi(
           userRef: pending.userRef,
           handle: pending.handle,
           displayName: pending.displayName,
-          linked: !current ? null : current.userId === who.id ? "self" : "other",
+          linked: !current
+            ? null
+            : current.userId === who.id
+              ? "self"
+              : s.store.chatOnlyMember(pending.platform, pending.userRef)
+                ? "chat-only"
+                : "other",
           expiresAt: new Date(pending.expires).toISOString(),
         });
       }
@@ -341,35 +432,7 @@ export async function handleApi(
         const input = z
           .object({ move: z.boolean().default(false) })
           .parse(inputBody ?? {});
-        const identity = s.store.transaction(() => {
-          const pending = s.store.linkCode(code);
-          if (!pending)
-            throw new AppError(404, "This link is invalid or has expired");
-          const current = s.store.chatIdentity(pending.platform, pending.userRef);
-          const previous =
-            current && current.userId !== who.id
-              ? s.store.getUser(current.userId)
-              : undefined;
-          if (previous && !input.move)
-            throw new AppError(
-              409,
-              "This chat account is linked to another Proxdesk account. Confirm moving it to yours.",
-            );
-          s.store.deleteLinkCode(code);
-          const linked = s.store.linkChatIdentity(
-            pending.platform,
-            pending.userRef,
-            pending.displayName,
-            who.id,
-          );
-          s.store.audit(
-            who,
-            "Linked chat identity",
-            pending.displayName,
-            `${platformLabel(s, pending.platform)} · ${accountLabel(who)}${previous ? ` · moved from ${accountLabel(previous)}` : ""}`,
-          );
-          return linked;
-        });
+        const identity = linkAccount(s, code, who, input.move);
         return json({ identity: identityView(s, identity) });
       }
     }
@@ -437,6 +500,48 @@ export async function handleApi(
         throw new AppError(404, "Operation not found");
       s.requirePermission(who, op.vmId, "view");
       return json({ operation: op });
+    }
+    if (method === "GET" && path === "/vm-requests")
+      return json({
+        requests:
+          who.role === "admin"
+            ? pendingRequests(s)
+            : s.store.vmRequests(who.id),
+      });
+    if (method === "POST" && path === "/vm-requests") {
+      const input = z.object({ wanted: wantedVM }).parse(inputBody);
+      s.rateLimit(`vm-request:${who.id}`, 20, 60 * 60_000);
+      return json({ request: requestVM(s, who, input.wanted) }, 201);
+    }
+    const requestMatch = path.match(/^\/vm-requests\/([a-f0-9-]+)$/);
+    if (method === "DELETE" && requestMatch) {
+      withdrawRequest(s, who, requestMatch[1]);
+      return json({ ok: true });
+    }
+    const decisionMatch = path.match(
+      /^\/vm-requests\/([a-f0-9-]+)\/(approve|decline)$/,
+    );
+    if (method === "POST" && decisionMatch) {
+      admin(who);
+      const [, id, decision] = decisionMatch;
+      if (decision === "decline") declineRequest(s, who, id);
+      else {
+        const input = z
+          .object({
+            vmId: z.number().int().positive(),
+            permissions: z
+              .array(z.enum(permissions))
+              .min(1)
+              .max(permissions.length),
+          })
+          .parse(inputBody);
+        const vm = await s.vm(who, input.vmId, "view");
+        const current = s.store.session(token);
+        if (!current) throw new AppError(401, "Session expired");
+        admin(current);
+        approveRequest(s, current, id, vm, input.permissions);
+      }
+      return json({ requests: pendingRequests(s) });
     }
     if (method === "GET" && path === "/audit")
       return json({ events: s.store.audits(who) });
@@ -529,6 +634,7 @@ export async function handleApi(
           member.name,
           `${platformLabel(s, input.platform)} · ${accountLabel(target)}`,
         );
+        if (target.role === "admin") void promptAdmins(s, undefined, target.id);
       }
       return json({
         identities: s.store.chatIdentities().map((i) => identityView(s, i)),
@@ -660,6 +766,8 @@ export async function handleApi(
           );
           return result;
         });
+        if (target.role !== "admin" && updated.role === "admin" && updated.enabled)
+          void onPromoted(s, updated);
         return json({ user: updated });
       } catch (error) {
         throw new AppError(

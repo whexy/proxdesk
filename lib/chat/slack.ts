@@ -4,6 +4,9 @@ import type {
   AdapterStatus,
   ChatAdapter,
   ChatMember,
+  ApprovalDecision,
+  ApprovalPrompt,
+  ApprovalRef,
   ChatTarget,
   IncomingMessage,
 } from "./adapter";
@@ -41,10 +44,28 @@ export const slackCall: SlackCall = async (token, method, params) => {
   });
   const data = (await response.json()) as Record<string, any>;
   if (!data.ok) throw new Error(`Slack ${method} failed: ${data.error}`);
-  return data;
+  const scopes = response.headers.get("x-oauth-scopes");
+  return scopes === null ? data : { ...data, scopes };
+};
+
+type Sender = {
+  name: string;
+  handle: string;
+  /** Present only when Slack has confirmed it. */
+  email?: string;
+  teams: string[];
+  expires: number;
 };
 
 const leadingMention = /^\s*<@[A-Z0-9]+(\|[^>]*)?>/;
+/** Slack escapes these three characters in the text of events. */
+const unescape = (value: string) =>
+  value.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+const plainText = (value: string) => ({
+  type: "plain_text",
+  // Slack refuses option labels over 75 characters.
+  text: value.length > 75 ? `${value.slice(0, 74)}…` : value,
+});
 const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** Slack through Socket Mode: an outbound WebSocket, so the server needs no public URL. */
@@ -56,10 +77,11 @@ export class SlackAdapter implements ChatAdapter {
   private running = false;
   private socket?: WebSocket;
   private handler?: (message: IncomingMessage) => Promise<void>;
+  private decide?: (decision: ApprovalDecision) => Promise<void>;
   private seen = new Map<string, number>();
   private members?: { list?: ChatMember[]; error?: Error; expires: number };
-  private names = new Map<string, { name: string; handle: string; expires: number }>();
-  private bot?: { id: string; name: string };
+  private names = new Map<string, Sender>();
+  private bot?: { id: string; name: string; team: string };
   constructor(
     private settings: SlackSettings,
     private call: SlackCall = slackCall,
@@ -134,7 +156,8 @@ export class SlackAdapter implements ChatAdapter {
       ) {
         const event = message.payload?.event;
         if (event?.type === "app_mention") void this.handleMention(event);
-      }
+      } else if (message.type === "interactive")
+        void this.handleInteraction(message.payload);
     });
     await new Promise<void>((resolve) => {
       ws.on("close", () => resolve());
@@ -178,15 +201,127 @@ export class SlackAdapter implements ChatAdapter {
         userRef: event.user,
         userName: sender.name,
         userHandle: sender.handle,
+        // Slack Connect brings in people from other organizations, whose
+        // administrators can give them any address.
+        verifiedEmail:
+          bot.team && sender.teams.includes(bot.team) ? sender.email : undefined,
         conversation: event.channel,
         thread,
-        text: text.trim(),
+        text: unescape(text).trim(),
         target: { conversation: event.channel, thread, user: event.user },
         botName: bot.name,
       });
     } catch (error) {
       console.error("Slack request failed:", error);
     }
+  }
+  onDecision(handler: (decision: ApprovalDecision) => Promise<void>) {
+    this.decide = handler;
+  }
+  /** Buttons act; changing the VM or permissions only updates the state sent with them. */
+  async handleInteraction(payload: Record<string, any> | undefined) {
+    const action = payload?.actions?.[0];
+    const decision = action?.action_id;
+    if (
+      payload?.type !== "block_actions" ||
+      !payload.user?.id ||
+      (decision !== "approve" && decision !== "decline")
+    )
+      return;
+    const state = payload.state?.values;
+    try {
+      await this.decide?.({
+        requestId: String(action.value),
+        userRef: payload.user.id,
+        decision,
+        vmId: Number(state?.vm?.vm?.selected_option?.value) || undefined,
+        permissions: (state?.permissions?.permissions?.selected_options ?? []).map(
+          (option: { value: string }) => option.value,
+        ),
+      });
+    } catch (error) {
+      console.error("Slack decision failed:", error);
+    }
+  }
+  async requestApproval(userRef: string, prompt: ApprovalPrompt) {
+    const text = render(prompt.message, slackMarkup, prompt.requesterRef ?? userRef);
+    const vmOption = (vm: { id: number; name: string }) => ({
+      text: plainText(`${vm.name} (VM ${vm.id})`),
+      value: String(vm.id),
+    });
+    const permissions = prompt.permissions.map((p) => ({
+      option: { text: plainText(p.label), value: p.id },
+      checked: p.checked,
+    }));
+    const selected = prompt.vms.find((vm) => vm.id === prompt.selected);
+    // Slack accepts at most 100 options and refuses an empty list.
+    const vms = prompt.vms.slice(0, 100);
+    if (selected && !vms.includes(selected)) vms[vms.length - 1] = selected;
+    const blocks = [
+      { type: "section", text: { type: "mrkdwn", text } },
+      ...(vms.length
+        ? [
+            {
+              type: "section",
+              block_id: "vm",
+              text: { type: "mrkdwn", text: "*VM*" },
+              accessory: {
+                type: "static_select",
+                action_id: "vm",
+                placeholder: plainText("Choose a VM"),
+                options: vms.map(vmOption),
+                ...(selected ? { initial_option: vmOption(selected) } : {}),
+              },
+            },
+          ]
+        : []),
+      {
+        type: "actions",
+        block_id: "permissions",
+        elements: [
+          {
+            type: "checkboxes",
+            action_id: "permissions",
+            options: permissions.map((p) => p.option),
+            initial_options: permissions.filter((p) => p.checked).map((p) => p.option),
+          },
+        ],
+      },
+      {
+        type: "actions",
+        block_id: "decision",
+        elements: [
+          {
+            type: "button",
+            action_id: "approve",
+            style: "primary",
+            text: plainText("Approve"),
+            value: prompt.requestId,
+          },
+          {
+            type: "button",
+            action_id: "decline",
+            text: plainText("Decline"),
+            value: prompt.requestId,
+          },
+        ],
+      },
+    ];
+    const sent = await this.call(this.settings.botToken, "chat.postMessage", {
+      channel: userRef,
+      text,
+      blocks: JSON.stringify(blocks),
+    });
+    // Updating needs the direct-message channel, not the user it was addressed to.
+    return { conversation: String(sent.channel), message: String(sent.ts) };
+  }
+  async closeApproval(ref: ApprovalRef, message: ChatMessage) {
+    await this.call(this.settings.botToken, "chat.update", {
+      channel: ref.conversation,
+      ts: ref.message,
+      text: render(message, slackMarkup, ref.userRef),
+      blocks: "[]",
+    });
   }
   private text(target: ChatTarget, message: ChatMessage) {
     return render(message, slackMarkup, target.user);
@@ -209,40 +344,51 @@ export class SlackAdapter implements ChatAdapter {
       text: this.text(target, message),
     });
   }
+  async directMessage(userRef: string, message: ChatMessage) {
+    await this.reply({ conversation: userRef, user: userRef }, message);
+  }
   /**
-   * The bot's user ID and handle. Both are empty while Slack can't say, so
+   * The bot's user ID, handle, and workspace. All are empty while Slack can't say, so
    * the help still goes out; the request is retried on the next mention.
    */
   private async identity() {
     if (!this.bot)
       try {
-        const { user, user_id } = await this.call(this.settings.botToken, "auth.test", {});
-        this.bot = { id: user_id || "", name: user || "" };
+        const { user, user_id, team_id } = await this.call(this.settings.botToken, "auth.test", {});
+        this.bot = { id: user_id || "", name: user || "", team: team_id || "" };
       } catch (error) {
         console.error("Slack auth.test failed:", error);
       }
-    return this.bot ?? { id: "", name: "" };
+    return this.bot ?? { id: "", name: "", team: "" };
   }
   private async profile(id: string) {
     const { user } = await this.call(this.settings.botToken, "users.info", { user: id });
     return user as Record<string, any>;
   }
   /** Names stored when the sender links their account; the ID stands in when Slack can't say. */
-  private async sender(id: string) {
+  private async sender(id: string): Promise<Sender> {
     const cached = this.names.get(id);
     if (cached && cached.expires > Date.now()) return cached;
     try {
       const user = await this.profile(id);
-      const entry = {
+      const entry: Sender = {
         name: (user.profile?.real_name || user.real_name || user.name || id) as string,
         handle: (user.name || "") as string,
+        email:
+          user.is_email_confirmed === true && !user.is_stranger
+            ? (user.profile?.email as string | undefined)
+            : undefined,
+        // On Enterprise Grid, one person belongs to several workspaces.
+        teams: [user.team_id, ...(user.enterprise_user?.teams ?? [])].filter(
+          Boolean,
+        ) as string[],
         expires: Date.now() + 10 * 60_000,
       };
       this.names.set(id, entry);
       return entry;
     } catch (error) {
       console.error("Slack users.info failed:", error);
-      return { name: id, handle: "" };
+      return { name: id, handle: "", teams: [], expires: 0 };
     }
   }
   /**

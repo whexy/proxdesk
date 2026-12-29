@@ -163,11 +163,8 @@ test("importing into an empty database recreates the configuration safely", () =
   target.close();
 });
 
-test("an import never makes an account that cannot sign in an administrator", () => {
+test("an import makes chat-only members administrators, but not web accounts that cannot sign in", () => {
   const { store, alex } = source();
-  const legacy = store.createUser({ email: null, name: "Legacy", role: "member", enabled: true });
-  store.db.prepare("UPDATE users SET role='admin' WHERE id=?").run(legacy.id);
-  store.linkChatIdentity("slack", "U0LEGACY", "Legacy", legacy.id);
   const noPassword = store.createUser({
     email: "nopass@example.com",
     name: "No Password",
@@ -195,13 +192,10 @@ test("an import never makes an account that cannot sign in an administrator", ()
   });
   const warnings = plan.warnings.join("\n");
   assert.match(warnings, /nopass@example\.com: kept as a member; it cannot sign in yet/);
-  assert.match(warnings, /slack:U0SAM: imported as a member/);
-  assert.match(warnings, /slack:U0NEWADMIN: imported as a member/);
-  assert.match(warnings, /slack:U0LEGACY: imported as a member/);
+  assert.doesNotMatch(warnings, /slack:/);
   assert.equal(store.getUser(noPassword.id)?.role, "member");
-  assert.equal(store.getUser(legacy.id)?.role, "member");
-  assert.equal(store.getUser(store.chatIdentity("slack", "U0SAM")!.userId)?.role, "member");
-  assert.equal(store.getUser(store.chatIdentity("slack", "U0NEWADMIN")!.userId)?.role, "member");
+  assert.equal(store.getUser(store.chatIdentity("slack", "U0SAM")!.userId)?.role, "admin");
+  assert.equal(store.getUser(store.chatIdentity("slack", "U0NEWADMIN")!.userId)?.role, "admin");
   assert.equal(store.getUser(alex.id)?.role, "member");
   store.close();
 });

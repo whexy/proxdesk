@@ -56,6 +56,16 @@ export type Audit = {
   createdAt: string;
 };
 export type Grant = { userId: string; vmId: number; permissions: Permission[] };
+/** A member asking an administrator for a VM; they cannot see the VMs, so they describe it. */
+export type VMRequest = {
+  id: string;
+  userId: string;
+  userName: string;
+  userEmail: string | null;
+  wanted: string;
+  status: "pending" | "approved" | "declined";
+  createdAt: string;
+};
 export type ChatIdentity = {
   platform: string;
   userRef: string;

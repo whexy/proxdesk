@@ -1,6 +1,7 @@
 import { AppError, type Services } from "../services";
 import type { Operation, Permission, User, VM } from "../types";
 import type { ChatAdapter, ChatTarget, IncomingMessage } from "./adapter";
+import { decideInChat } from "../onboarding";
 import { help, outcome } from "./builtins";
 import {
   ChatError,
@@ -57,6 +58,7 @@ export class ChatBot {
       throw new Error(`A chat adapter with id "${adapter.id}" is already added`);
     this.adapters.set(adapter.id, { adapter, options });
     adapter.onMessage((message) => this.handle(adapter, message));
+    adapter.onDecision?.((decision) => decideInChat(this.services, adapter, decision));
   }
   list() {
     return [...this.adapters.values()];
@@ -71,6 +73,17 @@ export class ChatBot {
   stop() {
     this.stopped = true;
     for (const { adapter } of this.adapters.values()) adapter.stop();
+  }
+  /** Tells the account's owner something on every platform they are linked on and that can. */
+  async tell(userId: string, message: ChatMessage) {
+    for (const { platform, userRef } of this.services.store.chatIdentities(userId)) {
+      const adapter = this.adapters.get(platform)?.adapter;
+      try {
+        await adapter?.directMessage?.(userRef, message);
+      } catch (error) {
+        console.error(`${adapter?.label} direct message failed:`, error);
+      }
+    }
   }
   /** The account behind a chat identity, read fresh for every request. */
   private account(message: IncomingMessage): User | undefined {
@@ -137,6 +150,17 @@ export class ChatBot {
           if (account) return account;
           if (linked)
             throw new ChatError(text(icon("error"), " Your Proxdesk account is disabled."));
+          if (message.verifiedEmail)
+            throw new ChatError(
+              text(
+                icon("error"),
+                " You are not linked to a Proxdesk account. Mention me with ",
+                code("request"),
+                " and the VM you need, or with ",
+                code("join"),
+                " to create or link an account for the website.",
+              ),
+            );
           throw new ChatError(
             text(
               icon("error"),

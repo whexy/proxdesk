@@ -527,28 +527,23 @@ function importChatOnly(
   ctx: Context,
 ) {
   const current = chatOnlyOwner(store, entry.account);
-  if (entry.role === "admin")
-    ctx.plan.warnings.push(
-      `${entry.account}: imported as a member; a chat-only member cannot sign in, so it cannot be an administrator`,
-    );
   if (!current) {
     const created = store.createUser({
       email: null,
       name: entry.name,
-      role: "member",
+      role: entry.role,
       enabled: entry.enabled,
     });
     ctx.ids.set(entry.account, created.id);
     ctx.changes.push(
-      `create ${entry.name} (chat only, ${entry.account}, member, ${entry.enabled ? "enabled" : "disabled"})`,
+      `create ${entry.name} (chat only, ${entry.account}, ${entry.role}, ${entry.enabled ? "enabled" : "disabled"})`,
     );
     return;
   }
   ctx.ids.set(entry.account, current.id);
   const diff: string[] = [];
   if (current.name !== entry.name) diff.push(`name ${current.name} → ${entry.name}`);
-  // A chat-only administrator left by an older release can be demoted, never kept or made one.
-  const role = "member";
+  const { role } = entry;
   if (current.role !== role) diff.push(`role ${current.role} → ${role}`);
   if (current.enabled !== entry.enabled) diff.push(entry.enabled ? "enable" : "disable");
   store.updateUser(current.id, { name: entry.name, role, enabled: entry.enabled });

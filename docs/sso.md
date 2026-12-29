@@ -11,6 +11,8 @@ Single sign-on always runs on `APP_ORIGIN`: started from an address in `APP_ADDI
 
 ## Accounts
 
-The first single sign-on of a new email creates a disabled member. An administrator enables it under **Members** and grants VMs; it has none until then.
+Someone who opens the [chat bot's link](chat.md#onboard-people-from-slack) and continues with single sign-on gets an enabled account at once, if both sides confirm the same email.
+
+Otherwise, the first single sign-on of a new email creates a disabled member. An administrator enables it under **Members** and grants VMs; it has none until then.
 
 If an account with that email already exists, the sign-in links to it. From then on, the account is bound to the provider's subject identifier, not the email, and another identity with the same email is refused.

@@ -21,7 +21,7 @@ function slack(channels = [CHANNEL]) {
   const call: SlackCall = async (_token, method, params) => {
     calls.push({ method, params });
     if (method === "apps.connections.open") return { ok: true, url: socketUrl };
-    if (method === "auth.test") return { ok: true, user: "proxdesk", user_id: "U0BOT" };
+    if (method === "auth.test") return { ok: true, user: "proxdesk", user_id: "U0BOT", team_id: "T0HOME" };
     if (method === "conversations.members")
       return {
         ok: true,
@@ -191,4 +191,96 @@ test("Socket Mode acknowledges every envelope but acts on a redelivered event on
   assert.equal(s.store.activeOperations().length, 1);
   adapter.stop();
   server.close();
+});
+
+test("only a confirmed email from the bot's own workspace is passed on", async () => {
+  const { s } = setup();
+  const profiles: Record<string, object> = {
+    U0OK: { team_id: "T0HOME", is_email_confirmed: true },
+    U0GRID: { team_id: "T0ORG", is_email_confirmed: true, enterprise_user: { teams: ["T0HOME"] } },
+    U0UNCONFIRMED: { team_id: "T0HOME", is_email_confirmed: false },
+    U0EXTERNAL: { team_id: "T0OTHER", is_email_confirmed: true },
+    U0STRANGER: { team_id: "T0HOME", is_email_confirmed: true, is_stranger: true },
+  };
+  const adapter = new SlackAdapter(
+    { appToken: "xapp-test", botToken: "xoxb-test", channels: [CHANNEL] },
+    async (_token, method, params) =>
+      method === "auth.test"
+        ? { ok: true, user: "proxdesk", user_id: "U0BOT", team_id: "T0HOME" }
+        : { ok: true, user: { name: "x", profile: { email: "x@example.com" }, ...profiles[params.user] } },
+  );
+  adapters.push(adapter);
+  const seen: Record<string, string | undefined> = {};
+  adapter.onMessage(async (m) => void (seen[m.userRef] = m.verifiedEmail));
+  for (const user of Object.keys(profiles))
+    await adapter.handleMention({ user, channel: CHANNEL, text: "<@U0BOT> link", ts: "1.1" });
+  assert.deepEqual(seen, {
+    U0OK: "x@example.com",
+    U0GRID: "x@example.com",
+    U0UNCONFIRMED: undefined,
+    U0EXTERNAL: undefined,
+    U0STRANGER: undefined,
+  });
+  assert.equal(s.store.users().length, 4);
+});
+
+test("an approval prompt is a direct message whose buttons decide, then disappear", async () => {
+  const calls: { method: string; params: Record<string, string> }[] = [];
+  const adapter = new SlackAdapter(
+    { appToken: "xapp-test", botToken: "xoxb-test", channels: [CHANNEL] },
+    async (_token, method, params) => {
+      calls.push({ method, params });
+      return { ok: true, channel: "D0ADMIN", ts: "5.5" };
+    },
+  );
+  adapters.push(adapter);
+  const vms = Array.from({ length: 120 }, (_, i) => ({ id: i + 1, name: `vm-${i + 1}` }));
+  const sent = await adapter.requestApproval("U0ADMIN", {
+    requestId: "r1",
+    message: { blocks: [{ paragraph: [{ requester: true }, " wants <!here>"] }] },
+    requesterRef: "U0ZIJUN",
+    vms,
+    selected: 115,
+    permissions: [
+      { id: "view", label: "View status", checked: true },
+      { id: "reset", label: "Force reset", checked: false },
+    ],
+  });
+  assert.deepEqual(sent, { conversation: "D0ADMIN", message: "5.5" });
+  const [post] = calls;
+  assert.equal(post.params.channel, "U0ADMIN");
+  assert.equal(post.params.text, "<@U0ZIJUN> wants &lt;!here&gt;");
+  const blocks = JSON.parse(post.params.blocks);
+  const select = blocks[1].accessory;
+  assert.equal(select.options.length, 100);
+  assert.equal(select.initial_option.value, "115");
+  assert.ok(select.options.some((o: { value: string }) => o.value === "115"));
+
+  const decisions: object[] = [];
+  adapter.onDecision(async (d) => void decisions.push(d));
+  const press = (action_id: string) =>
+    adapter.handleInteraction({
+      type: "block_actions",
+      user: { id: "U0ADMIN" },
+      actions: [{ action_id, value: "r1" }],
+      state: {
+        values: {
+          vm: { vm: { selected_option: { value: "115" } } },
+          permissions: { permissions: { selected_options: [{ value: "view" }] } },
+        },
+      },
+    });
+  await press("vm");
+  await press("approve");
+  assert.deepEqual(decisions, [
+    { requestId: "r1", userRef: "U0ADMIN", decision: "approve", vmId: 115, permissions: ["view"] },
+  ]);
+  await adapter.closeApproval(
+    { platform: "slack", userRef: "U0ADMIN", ...sent },
+    { blocks: [{ paragraph: ["done"] }] },
+  );
+  assert.deepEqual(calls[1], {
+    method: "chat.update",
+    params: { channel: "D0ADMIN", ts: "5.5", text: "done", blocks: "[]" },
+  });
 });

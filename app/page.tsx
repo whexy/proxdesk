@@ -51,6 +51,7 @@ import {
   type Permission,
   type User,
   type VM,
+  type VMRequest,
 } from "@/lib/types";
 import type { BackupFile, BackupStatus } from "@/lib/backups";
 import type { Check as HealthCheck } from "@/lib/doctor";
@@ -230,7 +231,8 @@ export default function Home() {
   const [vms, setVms] = useState<VM[]>([]),
     [events, setEvents] = useState<Audit[]>([]),
     [members, setMembers] = useState<User[]>([]),
-    [grants, setGrants] = useState<Grant[]>([]);
+    [grants, setGrants] = useState<Grant[]>([]),
+    [requests, setRequests] = useState<PendingRequest[]>([]);
   const [loading, setLoading] = useState(false),
     [loadError, setLoadError] = useState(""),
     [checkedAt, setCheckedAt] = useState("");
@@ -251,6 +253,8 @@ export default function Home() {
   const [consoleVM, setConsoleVM] = useState<VM | null>(null),
     [newMember, setNewMember] = useState(false),
     [editMember, setEditMember] = useState<User | null>(null),
+    [requestingVM, setRequestingVM] = useState(false),
+    [review, setReview] = useState<PendingRequest | null>(null),
     [changePassword, setChangePassword] = useState(false),
     [chatAccounts, setChatAccounts] = useState(false);
   // Set on /link/<code>, the page a chat bot sends for linking an account.
@@ -263,11 +267,13 @@ export default function Home() {
   const refresh = useCallback(async (who: User, silent = false) => {
     if (!silent) setLoading(true);
     try {
-      const [inventory, audit, session] = await Promise.all([
+      const [inventory, audit, session, asked] = await Promise.all([
         api<{ vms: VM[]; checkedAt: string }>("/vms"),
         api<{ events: Audit[] }>("/audit"),
         api<{ workspaceName?: string }>("/auth/session"),
+        api<{ requests: PendingRequest[] }>("/vm-requests"),
       ]);
+      setRequests(asked.requests);
       if (session.workspaceName) setWorkspaceName(session.workspaceName);
       setVms(inventory.vms);
       setCheckedAt(inventory.checkedAt);
@@ -369,6 +375,8 @@ export default function Home() {
     setConsoleVM(null);
     setNewMember(false);
     setEditMember(null);
+    setRequestingVM(false);
+    setReview(null);
     setChangePassword(false);
     setChatAccounts(false);
   }, []);
@@ -406,6 +414,7 @@ export default function Home() {
       setEvents([]);
       setMembers([]);
       setGrants([]);
+      setRequests([]);
       setSelected(null);
       setAccountMenu(null);
       closeModal();
@@ -463,16 +472,22 @@ export default function Home() {
         <Spinner size={22} />
       </div>
     );
-  if (!user)
-    return (
-      <SignIn
-        demo={demo}
-        oidc={oidc}
-        onLogin={login}
-        initialError={loadError}
-        returnTo={linkCode ? `/link/${linkCode}` : undefined}
+  if (!user) {
+    const signIn = { demo, oidc, onLogin: login, initialError: loadError };
+    return linkCode ? (
+      <SignUp
+        code={linkCode}
+        signIn={signIn}
+        onCreated={(created) => {
+          history.replaceState(null, "", "/");
+          setLinkCode(null);
+          setUser(created);
+        }}
       />
+    ) : (
+      <SignIn {...signIn} />
     );
+  }
   if (linkCode) return <LinkAccount code={linkCode} user={user} />;
 
   const tabs: [typeof tab, string][] = [
@@ -520,6 +535,12 @@ export default function Home() {
                 }}
               >
                 {label}
+                {id === "members" && requests.length > 0 && (
+                  <span className="chip ml-2">
+                    {requests.length}
+                    <span className="sr-only"> VM requests</span>
+                  </span>
+                )}
               </button>
             ))}
           </nav>
@@ -614,6 +635,15 @@ export default function Home() {
           {tab === "vms" && (
             <>
               <PageHeading title="Virtual machines">
+                {user.role === "member" && (
+                  <button
+                    className="btn-solid"
+                    onClick={() => setRequestingVM(true)}
+                  >
+                    <Plus size={16} />
+                    Request a VM
+                  </button>
+                )}
                 <button
                   className="btn-soft"
                   onClick={() => refresh(user)}
@@ -626,6 +656,54 @@ export default function Home() {
                   Refresh
                 </button>
               </PageHeading>
+              {user.role === "member" && requests.length > 0 && (
+                <section
+                  className="paper min-w-0 pb-2"
+                  aria-label="Your VM requests"
+                >
+                  <div className="card-head">
+                    <h2 className="card-title">Your requests</h2>
+                  </div>
+                  <ul>
+                    {requests.map((request) => (
+                      <li
+                        key={request.id}
+                        className="border-rule flex items-center gap-3 border-t px-4 py-3 text-sm sm:px-6"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <p className="text-ink font-medium break-words">
+                            {request.wanted}
+                          </p>
+                          <p className="text-ink-muted text-xs">
+                            {request.status === "pending"
+                              ? "Waiting for an administrator"
+                              : "Declined"}{" "}
+                            · {time(request.createdAt)}
+                          </p>
+                        </div>
+                        {request.status === "pending" && (
+                          <button
+                            className="btn-soft px-3 py-1.5"
+                            aria-label={`Withdraw request for ${request.wanted}`}
+                            onClick={async () => {
+                              try {
+                                await api(`/vm-requests/${request.id}`, {
+                                  method: "DELETE",
+                                });
+                                await refresh(user, true);
+                              } catch (error) {
+                                notifyError(error);
+                              }
+                            }}
+                          >
+                            Withdraw
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
               <section
                 className="glass-card w-full p-6 max-sm:rounded-none lg:p-8"
                 aria-label="Summary"
@@ -875,7 +953,7 @@ export default function Home() {
                           ? "Try another search or status."
                           : user.role === "admin"
                             ? "Check the service account’s VM access in Proxmox."
-                            : "Ask your administrator to assign a VM to your account."
+                            : "Request the VM you need. An administrator approves it."
                       }
                     >
                       {(search || filter !== "all") && (
@@ -938,6 +1016,46 @@ export default function Home() {
                   Add member
                 </button>
               </PageHeading>
+              {requests.length > 0 && (
+                <section
+                  className="paper min-w-0 pb-2"
+                  aria-label="VM requests"
+                >
+                  <div className="card-head">
+                    <h2 className="card-title">
+                      VM requests
+                      <span className="chip">{requests.length}</span>
+                    </h2>
+                  </div>
+                  <ul>
+                    {requests.map((request) => (
+                      <li
+                        key={request.id}
+                        className="border-rule flex flex-wrap items-center gap-x-6 gap-y-3 border-t px-4 py-3 text-sm sm:px-6"
+                      >
+                        <Person
+                          name={request.userName}
+                          detail={requesterProof(request)}
+                        />
+                        <p className="text-ink min-w-0 flex-1 break-words">
+                          {request.wanted}
+                        </p>
+                        <span className="text-ink-muted text-xs whitespace-nowrap">
+                          {time(request.createdAt)}
+                        </span>
+                        <button
+                          className="btn-soft px-3 py-1.5"
+                          aria-label={`Review request from ${request.userName}`}
+                          onClick={() => setReview(request)}
+                        >
+                          Review
+                          <ChevronRight size={13} />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
               <section className="paper min-w-0 pb-2">
                 <div className="card-head">
                   <h2 className="card-title">
@@ -1280,6 +1398,40 @@ export default function Home() {
             await api(`/users/${editMember.id}`, { method: "DELETE" });
             setEditMember(null);
             setToast({ message: `${editMember.name} deleted` });
+            await refresh(user, true);
+          }}
+        />
+      )}
+      {requestingVM && (
+        <RequestVM
+          onClose={closeModal}
+          onSave={async (wanted) => {
+            await api("/vm-requests", {
+              method: "POST",
+              body: JSON.stringify({ wanted }),
+            });
+            setRequestingVM(false);
+            await refresh(user, true);
+          }}
+        />
+      )}
+      {review && (
+        <ReviewRequest
+          request={review}
+          vms={vms}
+          onClose={closeModal}
+          onDecide={async (decision, grant) => {
+            await api(`/vm-requests/${review.id}/${decision}`, {
+              method: "POST",
+              body: JSON.stringify(grant ?? {}),
+            });
+            setReview(null);
+            setToast({
+              message:
+                decision === "approve"
+                  ? `Access granted to ${review.userName}`
+                  : `Request from ${review.userName} declined`,
+            });
             await refresh(user, true);
           }}
         />
@@ -1939,7 +2091,7 @@ type LinkPreview = {
   userRef: string;
   handle: string;
   displayName: string;
-  linked: "self" | "other" | null;
+  linked: "self" | "other" | "chat-only" | null;
 };
 function LinkAccount({ code, user }: { code: string; user: User }) {
   const [preview, setPreview] = useState<LinkPreview | null>(null),
@@ -2026,6 +2178,12 @@ function LinkAccount({ code, user }: { code: string; user: User }) {
               ? `This ${label} user is already linked to your account.`
               : `The bot will act for this ${label} user with your VM permissions, including power actions.`}
           </p>
+          {preview.linked === "chat-only" && (
+            <p className="form-note mt-2">
+              Its chat-only member, with any VM access, becomes part of your
+              account.
+            </p>
+          )}
           {preview.linked === "other" && (
             <label className="check mt-4">
               <input
@@ -2492,13 +2650,365 @@ function Select({
   );
 }
 
-function SignIn({
-  demo,
-  oidc,
-  onLogin,
-  initialError,
-  returnTo,
+type SignUpInfo = {
+  state: "available" | "existing" | "unavailable";
+  platformLabel: string;
+  userRef: string;
+  handle: string;
+  email?: string;
+  needsVM?: boolean;
+  /** An administrator already gave this chat user the administrator role. */
+  admin?: boolean;
+  reason?: string;
+};
+/** The page behind a chat link for someone signed out: a new account, or sign-in to link one. */
+function SignUp({
+  code,
+  signIn,
+  onCreated,
 }: {
+  code: string;
+  signIn: Pick<SignInProps, "demo" | "oidc" | "onLogin" | "initialError">;
+  onCreated: (user: User) => void;
+}) {
+  const [info, setInfo] = useState<SignUpInfo | null>(null),
+    [invalid, setInvalid] = useState(""),
+    [registered, setRegistered] = useState(false),
+    [password, setPassword] = useState(""),
+    [shown, setShown] = useState(false),
+    [wanted, setWanted] = useState(""),
+    [busy, setBusy] = useState(false),
+    [error, setError] = useState("");
+  const returnTo = `/link/${code}`;
+  useEffect(() => {
+    api<SignUpInfo>(`/signup/${code}`)
+      .then(setInfo)
+      .catch((err) => setInvalid(err.message));
+  }, [code]);
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      const { user } = await api<{ user: User }>(`/signup/${code}`, {
+        method: "POST",
+        body: JSON.stringify({
+          password,
+          ...(wanted.trim() ? { wanted: wanted.trim() } : {}),
+        }),
+      });
+      onCreated(user);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Could not create the account",
+      );
+      setBusy(false);
+    }
+  }
+  if (invalid) return <SignIn {...signIn} initialError={invalid} />;
+  if (!info)
+    return (
+      <div
+        className="text-ink-muted flex min-h-dvh items-center justify-center"
+        aria-label="Loading"
+      >
+        <Spinner size={22} />
+      </div>
+    );
+  if (info.state !== "available" || registered)
+    return (
+      <SignIn
+        {...signIn}
+        returnTo={returnTo}
+        initialError={info.reason ?? ""}
+        onBack={registered ? () => setRegistered(false) : undefined}
+      />
+    );
+  return (
+    <AuthPage icon={<Users size={20} />} title="Create your account">
+      <p className="page-subtitle">
+        For {info.platformLabel} user{" "}
+        <strong className="text-ink">
+          {info.handle ? `@${info.handle}` : info.userRef}
+        </strong>
+      </p>
+      {info.admin && (
+        <p className="notice mt-5" role="note">
+          <Shield size={17} />
+          You have been made an administrator. Your account can manage every VM
+          and member.
+        </p>
+      )}
+      {error && (
+        <div className="notice mt-5" role="alert">
+          <XCircle size={17} />
+          {error}
+        </div>
+      )}
+      {signIn.oidc && (
+        <div className="mt-6 flex flex-col gap-4">
+          <a
+            className="btn-glass w-full justify-center"
+            href={`/api/auth/oidc?next=${encodeURIComponent(returnTo)}`}
+          >
+            Continue with SSO
+            <ArrowUpRight size={16} />
+          </a>
+          <p className="divider">or choose a password</p>
+        </div>
+      )}
+      <form
+        onSubmit={submit}
+        className={`flex flex-col gap-4 ${signIn.oidc ? "mt-4" : "mt-6"}`}
+      >
+        <label className="field">
+          Email address
+          <input
+            className="input"
+            id="email"
+            name="email"
+            type="email"
+            autoComplete="username"
+            readOnly
+            value={info.email}
+          />
+        </label>
+        <label className="field">
+          Password
+          <input
+            className="input"
+            id="new-password"
+            name="new-password"
+            type={shown ? "text" : "password"}
+            autoComplete="new-password"
+            placeholder="At least 12 characters"
+            required
+            minLength={12}
+            maxLength={256}
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
+        </label>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={shown}
+            onChange={(e) => setShown(e.target.checked)}
+          />
+          Show password
+        </label>
+        {info.needsVM && (
+          <label className="field">
+            <span>
+              VM you need <span className="field-hint">Optional</span>
+            </span>
+            <input
+              className="input"
+              name="wanted"
+              autoComplete="off"
+              maxLength={200}
+              placeholder="Its name, or what it is for"
+              value={wanted}
+              onChange={(e) => setWanted(e.target.value)}
+            />
+          </label>
+        )}
+        <button className="btn-solid mt-1 w-full" disabled={busy}>
+          {busy ? <Spinner size={16} /> : <ArrowRight size={16} />}
+          Create account
+        </button>
+      </form>
+      <p className="divider mt-5">or</p>
+      <button
+        className="btn-glass mt-4 w-full justify-center"
+        disabled={busy}
+        onClick={() => setRegistered(true)}
+      >
+        <Shield size={16} />I am a registered admin
+      </button>
+    </AuthPage>
+  );
+}
+
+type PendingRequest = VMRequest & { chatAccounts?: string[] };
+/** What identifies a requester beyond the name, which people choose themselves. */
+const requesterProof = (request: PendingRequest) =>
+  request.userEmail ?? (request.chatAccounts?.join(", ") || null);
+
+function RequestVM({
+  onClose,
+  onSave,
+}: {
+  onClose: () => void;
+  onSave: (wanted: string) => Promise<void>;
+}) {
+  const [wanted, setWanted] = useState(""),
+    [busy, setBusy] = useState(false),
+    [error, setError] = useState("");
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      await onSave(wanted.trim());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not send the request");
+      setBusy(false);
+    }
+  }
+  return (
+    <Modal title="Request a VM" onClose={onClose}>
+      <form onSubmit={submit} className="flex flex-col gap-4">
+        {error && (
+          <div className="notice" role="alert">
+            <XCircle size={17} />
+            {error}
+          </div>
+        )}
+        <label className="field">
+          VM you need
+          <input
+            className="input"
+            name="wanted"
+            autoComplete="off"
+            required
+            maxLength={200}
+            placeholder="Its name, or what it is for"
+            value={wanted}
+            onChange={(e) => setWanted(e.target.value)}
+          />
+        </label>
+        <DialogFooter>
+          <button
+            type="button"
+            className="btn-soft"
+            onClick={onClose}
+            disabled={busy}
+          >
+            Cancel
+          </button>
+          <button className="btn-solid" disabled={busy || !wanted.trim()}>
+            {busy && <Spinner />}Send request
+          </button>
+        </DialogFooter>
+      </form>
+    </Modal>
+  );
+}
+
+function ReviewRequest({
+  request,
+  vms,
+  onClose,
+  onDecide,
+}: {
+  request: PendingRequest;
+  vms: VM[];
+  onClose: () => void;
+  onDecide: (
+    decision: "approve" | "decline",
+    grant?: { vmId: number; permissions: Permission[] },
+  ) => Promise<void>;
+}) {
+  const [vmId, setVmId] = useState(() => {
+      const wanted = request.wanted.toLowerCase();
+      const match = vms.find(
+        (vm) => vm.name.toLowerCase() === wanted || String(vm.id) === wanted,
+      );
+      return match ? String(match.id) : "";
+    }),
+    [access, setAccess] = useState<Permission[]>(
+      permissions.filter((p) => p !== "reset"),
+    ),
+    [busy, setBusy] = useState(false),
+    [error, setError] = useState("");
+  async function decide(decision: "approve" | "decline") {
+    setBusy(true);
+    setError("");
+    try {
+      await onDecide(
+        decision,
+        decision === "approve"
+          ? { vmId: Number(vmId), permissions: access }
+          : undefined,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not save");
+      setBusy(false);
+    }
+  }
+  return (
+    <Modal title="VM request" onClose={onClose}>
+      <form
+        className="flex flex-col gap-4"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void decide("approve");
+        }}
+      >
+        {error && (
+          <div className="notice" role="alert">
+            <XCircle size={17} />
+            {error}
+          </div>
+        )}
+        <Person name={request.userName} detail={requesterProof(request)} />
+        <p className="notice break-words">{request.wanted}</p>
+        <label className="field">
+          VM to give
+          <Select
+            required
+            value={vmId}
+            onChange={(e) => setVmId(e.target.value)}
+          >
+            <option value="">Choose a VM</option>
+            {vms.map((vm) => (
+              <option key={vm.id} value={vm.id}>
+                {vm.name} (VM {vm.id})
+              </option>
+            ))}
+          </Select>
+        </label>
+        <fieldset className="flex flex-wrap gap-x-5 gap-y-2">
+          <legend className="sr-only">Permissions</legend>
+          {permissions.map((permission) => (
+            <label key={permission} className="check">
+              <input
+                type="checkbox"
+                checked={access.includes(permission)}
+                // Every other permission includes seeing the VM.
+                disabled={permission === "view"}
+                onChange={(e) =>
+                  setAccess((previous) =>
+                    e.target.checked
+                      ? [...previous, permission]
+                      : previous.filter((p) => p !== permission),
+                  )
+                }
+              />
+              {permissionNames[permission]}
+            </label>
+          ))}
+        </fieldset>
+        <DialogFooter>
+          <button
+            type="button"
+            className="btn-soft"
+            onClick={() => decide("decline")}
+            disabled={busy}
+          >
+            Decline
+          </button>
+          <button className="btn-solid" disabled={busy || !vmId}>
+            {busy && <Spinner />}Approve
+          </button>
+        </DialogFooter>
+      </form>
+    </Modal>
+  );
+}
+
+type SignInProps = {
   demo: boolean;
   oidc: boolean;
   /** Where single sign-on returns to; local sign-in stays on the current page. */
@@ -2509,7 +3019,17 @@ function SignIn({
     role?: "admin" | "member",
   ) => Promise<void>;
   initialError: string;
-}) {
+  /** Returns to the sign-up form this was opened from. */
+  onBack?: () => void;
+};
+function SignIn({
+  demo,
+  oidc,
+  onLogin,
+  initialError,
+  returnTo,
+  onBack,
+}: SignInProps) {
   const [email, setEmail] = useState(""),
     [password, setPassword] = useState(""),
     [busy, setBusy] = useState(false),
@@ -2620,6 +3140,11 @@ function SignIn({
         <Shield size={14} />
         VM access is assigned by your administrator.
       </p>
+      {onBack && (
+        <button className="btn-glass mt-4 w-full justify-center" onClick={onBack}>
+          Create a new account instead
+        </button>
+      )}
     </AuthPage>
   );
 }
@@ -2777,8 +3302,6 @@ function MemberAccess({
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
     [confirmDelete, setConfirmDelete] = useState(false);
-  // A chat-only member cannot sign in, so it can manage nothing as an administrator.
-  const canBeAdmin = member.email !== null || (!!email && !!password);
   const [access, setAccess] = useState<Record<number, Permission[]>>(() =>
     Object.fromEntries(
       vms.map((vm) => [
@@ -2890,13 +3413,12 @@ function MemberAccess({
               onChange={(e) => setRole(e.target.value as "admin" | "member")}
             >
               <option value="member">Member</option>
-              {(canBeAdmin || member.role === "admin") && (
-                <option value="admin">Administrator</option>
-              )}
+              <option value="admin">Administrator</option>
             </Select>
-            {!canBeAdmin && (
+            {member.email === null && role === "admin" && (
               <span className="field-hint">
-                Administrators need an email and a way to sign in
+                To sign in here, they mention the bot with &ldquo;link&rdquo; and
+                create their account
               </span>
             )}
           </label>

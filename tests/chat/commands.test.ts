@@ -52,7 +52,7 @@ test("anything but a command gets the help in thread and changes nothing", async
     assert.equal(target.thread, "1.1");
     assert.match(text, /^@U0[A-Z]+ I can manage your VMs\. Mention me with one of these:/);
     assert.match(text, /- @proxdesk reset \[vm\]: hard reset; unsaved work is lost/);
-    assert.match(text, /- @proxdesk link: link your account to Proxdesk/);
+    assert.match(text, /- @proxdesk link: create your Proxdesk account, or link the one you have/);
   }
   assert.equal(s.store.activeOperations().length, 0);
 });
